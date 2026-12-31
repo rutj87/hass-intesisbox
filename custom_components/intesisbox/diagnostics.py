@@ -12,19 +12,20 @@ from . import IntesisBoxConfigEntry
 
 # The address and hardware identity of a box on someone's LAN are not needed
 # to diagnose a protocol problem, and should not travel with a bug report.
-TO_REDACT = {CONF_HOST, "mac", "unique_id"}
+TO_REDACT = {CONF_HOST, "mac", "unique_id", "serial_number"}
 
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: IntesisBoxConfigEntry
 ) -> dict[str, Any]:
-    """Return the entry, and the controller's view of the device."""
+    """Return the entry, its options, and the controller's view of the device."""
     return async_redact_data(
         {
             "entry": {
                 "title": entry.title,
                 "unique_id": entry.unique_id,
                 "data": dict(entry.data),
+                "options": dict(entry.options),
             },
             "device": entry.runtime_data.diagnostics(),
         },

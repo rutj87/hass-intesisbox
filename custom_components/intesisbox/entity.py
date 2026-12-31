@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 
@@ -23,14 +24,22 @@ class IntesisBoxEntity(Entity):
     def __init__(self, controller: IntesisBox, device_name: str) -> None:
         """Bind to the controller and describe the device it belongs to."""
         self._controller = controller
-        # The same identifier the climate entity uses, so every entity of
-        # one box lands on one device in the registry.
+        mac = controller.device_mac_address
+        identifiers = {(DOMAIN, mac)} if mac else set()
+        connections = (
+            {(dr.CONNECTION_NETWORK_MAC, dr.format_mac(mac))} if mac else set()
+        )
+        # The same identifier every entity of one box uses, so every entity
+        # lands on one device in the registry and links to network trackers.
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, controller.device_mac_address)},
+            identifiers=identifiers,
+            connections=connections,
             name=device_name,
             manufacturer="Intesis",
             model=controller.device_model,
             sw_version=controller.firmware_version,
+            hw_version=controller.hw_version,
+            serial_number=controller.serial_number,
         )
 
     @property

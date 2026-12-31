@@ -1,12 +1,13 @@
 """Support for IntesisBox Smart AC Controllers.
 
 For more details about this platform, please refer to the documentation at
-https://github.com/jnimmo/hass-intesisbox
+https://github.com/rutj87/hass-intesisbox
 """
 
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -16,9 +17,20 @@ from homeassistant.components.climate import (
 from homeassistant.components.climate.const import ATTR_HVAC_MODE
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.exceptions import HomeAssistantError
 
-from . import CONF_ENABLE_SWING, CONF_TWO_STAGE_FAN, DOMAIN, IntesisBoxConfigEntry
-from .intesisbox import MODES, IntesisBox
+from . import (
+    CONF_COOL_MIN_TEMP,
+    CONF_ENABLE_SWING,
+    CONF_HEAT_MAX_TEMP,
+    CONF_TEMPERATURE_STEP,
+    CONF_TWO_STAGE_FAN,
+    DEFAULT_HEAT_MAX_TEMP,
+    DEFAULT_TEMPERATURE_STEP,
+    IntesisBoxConfigEntry,
+)
+from .entity import IntesisBoxEntity
+from .intesisbox import MODES, IntesisBox, IntesisBoxCommandError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +94,17 @@ def vane_to_device(mode: str) -> str:
     return VANE_E_TO_I.get(mode, mode).upper()
 
 
+def _parse_optional_temp(raw: Any, default: float | None) -> float | None:
+    """Parse an optional float option, treating None or <=0 as unset."""
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else None
+
+
 async def async_setup_entry(
     hass, entry: IntesisBoxConfigEntry, async_add_entities
 ) -> None:
@@ -92,16 +115,14 @@ async def async_setup_entry(
     address until the user renames it.
     """
     async_add_entities(
-        [IntesisBoxAC(entry.runtime_data, name=entry.title, entry=entry)], True
+        [IntesisBoxAC(entry.runtime_data, name=entry.title, entry=entry)]
     )
 
 
-class IntesisBoxAC(ClimateEntity):
+class IntesisBoxAC(IntesisBoxEntity, ClimateEntity):
     """Represents an Intesisbox air conditioning device."""
 
-    # The device carries the name; the single climate entity has none of its
-    # own, so renaming the device renames the entity with it.
-    _attr_has_entity_name = True
+    _attr_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(
         self,
@@ -112,38 +133,37 @@ class IntesisBoxAC(ClimateEntity):
     ):
         """Initialize the thermostat."""
         _LOGGER.debug("Setting up climate device.")
-        self._controller = controller
+        device_name = name or controller.device_mac_address or "IntesisBox"
+        super().__init__(controller, device_name)
+
         self._entry = entry
-        self._enable_swing = (
-            entry.options.get(CONF_ENABLE_SWING, True) if entry else True
+        options = entry.options if entry else {}
+        self._enable_swing = bool(options.get(CONF_ENABLE_SWING, True))
+        self._two_stage_fan = bool(options.get(CONF_TWO_STAGE_FAN, False))
+        step = float(options.get(CONF_TEMPERATURE_STEP, DEFAULT_TEMPERATURE_STEP))
+        self._temperature_step = (
+            step if step in (0.5, 1.0) else DEFAULT_TEMPERATURE_STEP
         )
-        self._two_stage_fan = (
-            entry.options.get(CONF_TWO_STAGE_FAN, False) if entry else False
+        self._heat_max_temp = _parse_optional_temp(
+            options.get(CONF_HEAT_MAX_TEMP, DEFAULT_HEAT_MAX_TEMP),
+            DEFAULT_HEAT_MAX_TEMP,
+        )
+        self._cool_min_temp = _parse_optional_temp(
+            options.get(CONF_COOL_MIN_TEMP), None
         )
 
-        self._deviceid = controller.device_mac_address
-        self._devicename = name or controller.device_mac_address
-        self._unique_id = unique_id or controller.device_mac_address
+        self._attr_unique_id = unique_id or controller.device_mac_address
         self._connected = controller.is_connected
-        # Disable compatibility mode until 2025.1 as per https://developers.home-assistant.io/blog/2024/01/24/climate-climateentityfeatures-expanded/
-        self._enable_turn_on_off_backwards_compatibility = False
-
-        self._max_temp = controller.max_setpoint
-        self._min_temp = controller.min_setpoint
-        self._target_temperature = None
-        self._current_temp = None
-        self._rssi = None
-        self._vane_vertical = None
-        self._vane_horizontal = None
-        self._power = False
-        self._current_operation = None
 
         # Setup fan list. The controller deliberately becomes ready even when
         # the device ignores LIMITS:FANSP, so an empty list is a degraded
         # device, not a race: offer the entity without fan control rather
         # than failing setup forever.
-        self._fan_list = [x.title() for x in self._controller.fan_speed_list]
-        self._fan_speed = None
+        self._raw_fan_list = [x.upper() for x in self._controller.fan_speed_list]
+        self._numeric_fan_speeds = [s for s in self._raw_fan_list if s.isdigit()]
+        self._two_stage_low_speeds, self._two_stage_high_speeds = (
+            self._build_two_stage_buckets()
+        )
 
         # Setup operation list. A mode the device reports but we cannot map is
         # skipped with a warning rather than raising, so one unrecognised token
@@ -170,12 +190,12 @@ class IntesisBoxAC(ClimateEntity):
             self._operation_list += [MAP_OPERATION_MODE_TO_HA[m] for m in MODES]
 
         # Setup feature support
-        self._base_features = ClimateEntityFeature.TARGET_TEMPERATURE
-
-        self._base_features |= ClimateEntityFeature.TURN_ON
-        self._base_features |= ClimateEntityFeature.TURN_OFF
-
-        if len(self._fan_list) > 0:
+        self._base_features = (
+            ClimateEntityFeature.TARGET_TEMPERATURE
+            | ClimateEntityFeature.TURN_ON
+            | ClimateEntityFeature.TURN_OFF
+        )
+        if self._raw_fan_list:
             self._base_features |= ClimateEntityFeature.FAN_MODE
 
         # Swing control is not snapshotted here at all: the position lists and
@@ -183,8 +203,41 @@ class IntesisBoxAC(ClimateEntity):
         # and supported_features), because a unit that reports a vane position
         # but refuses to be commanded to one is only discovered when it
         # rejects a write, and a device may reveal an axis only after setup.
-
         _LOGGER.debug("Finished setting up climate entity!")
+
+    def _build_two_stage_buckets(self) -> tuple[set[str], set[str]]:
+        """Partition numeric fan speeds into low and high buckets."""
+        numeric = self._numeric_fan_speeds
+        if len(numeric) < 2:
+            return set(numeric), set()
+        if len(numeric) == 2:
+            return {numeric[0]}, {numeric[1]}
+        midpoint = len(numeric) // 2
+        return set(numeric[:midpoint]), set(numeric[midpoint:])
+
+    def _two_stage_command(self, fan_mode: str) -> str:
+        """Map a two-stage HA fan mode to the concrete protocol speed token."""
+        if fan_mode == "auto":
+            return "AUTO"
+        if fan_mode == "low" and self._numeric_fan_speeds:
+            return self._numeric_fan_speeds[0]
+        if fan_mode == "high" and self._numeric_fan_speeds:
+            if len(self._numeric_fan_speeds) == 2:
+                return self._numeric_fan_speeds[1]
+            if "3" in self._two_stage_high_speeds:
+                return "3"
+            return self._numeric_fan_speeds[-1]
+        return FAN_MODE_E_TO_I.get(fan_mode, fan_mode).upper()
+
+    def _on_controller_update(self) -> None:
+        """Log connection transitions and push live state to Home Assistant."""
+        if self._connected != self._controller.is_connected:
+            self._connected = self._controller.is_connected
+            if self._connected:
+                _LOGGER.info("Connection to IntesisBox was restored.")
+            else:
+                _LOGGER.warning("Lost connection to IntesisBox.")
+        super()._on_controller_update()
 
     @property
     def name(self) -> None:
@@ -192,301 +245,246 @@ class IntesisBoxAC(ClimateEntity):
         return None
 
     @property
-    def unique_id(self):
-        """Return the unique id of the AC device."""
-        return self._unique_id
-
-    @property
-    def temperature_unit(self):
-        """Intesisbox API uses celsius on the backend."""
-        return UnitOfTemperature.CELSIUS
-
-    @property
-    def device_info(self):
-        """Info about the IntesisBox itself."""
-        return {
-            "identifiers": {(DOMAIN, self.unique_id)},
-            "name": self._devicename,
-            "manufacturer": "Intesis",
-            "model": self._controller.device_model,
-            "sw_version": self._controller.firmware_version,
-        }
-
-    @property
-    def extra_state_attributes(self):
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Return the device specific state attributes."""
-        # Position is still reported even where the vane cannot be commanded -
-        # reading it works on hardware where writing does not.
-        attrs = {}
+        attrs: dict[str, Any] = {}
         if self._enable_swing:
-            if self._vane_vertical is not None:
-                attrs["vertical_swing"] = self._vane_vertical
-            if self._vane_horizontal is not None:
-                attrs["horizontal_swing"] = self._vane_horizontal
+            vertical = vane_to_ha(self._controller.vertical_swing)
+            horizontal = vane_to_ha(self._controller.horizontal_swing)
+            if vertical is not None:
+                attrs["vertical_swing"] = vertical
+            if horizontal is not None:
+                attrs["horizontal_swing"] = horizontal
 
-        if self._controller.is_connected:
-            attrs["ha_update_type"] = "push"
-        else:
-            attrs["ha_update_type"] = "poll"
-
+        attrs["ha_update_type"] = "push" if self._controller.is_connected else "poll"
         return attrs
 
-    async def async_set_temperature(self, **kwargs):
+    def _clamp_temperature(
+        self, temperature: float, effective_mode: HVACMode | None
+    ) -> float:
+        """Clamp a commanded temperature to configured mode bounds."""
+        if effective_mode == HVACMode.HEAT and self._heat_max_temp is not None:
+            temperature = min(temperature, self._heat_max_temp)
+        if effective_mode == HVACMode.COOL and self._cool_min_temp is not None:
+            temperature = max(temperature, self._cool_min_temp)
+        return temperature
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature."""
         _LOGGER.debug("async_set_temperature(%r)", kwargs)
 
         temperature = kwargs.get(ATTR_TEMPERATURE)
         operation_mode = kwargs.get(ATTR_HVAC_MODE)
 
-        if temperature is not None:
-            if (operation_mode or self.hvac_mode) == HVACMode.HEAT:
-                temperature = min(temperature, 28.0)
-            self._target_temperature = temperature
-
-        if operation_mode:
+        if operation_mode is not None:
             await self.async_set_hvac_mode(operation_mode)
 
-        if temperature:
-            await self._controller.async_set_temperature(temperature)
+        if temperature is not None:
+            effective_mode = operation_mode or self.hvac_mode
+            clamped = self._clamp_temperature(float(temperature), effective_mode)
+            try:
+                await self._controller.async_set_temperature(clamped, wait_for_ack=True)
+            except IntesisBoxCommandError as exc:
+                raise HomeAssistantError(str(exc)) from exc
             self.async_write_ha_state()
 
-    async def async_set_hvac_mode(self, hvac_mode):
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set operation mode."""
         _LOGGER.debug("async_set_hvac_mode(%s)", hvac_mode)
-        if hvac_mode == HVACMode.OFF:
-            await self._controller.async_set_power_off()
-            self._power = False
-        else:
-            await self._controller.async_set_mode(MAP_OPERATION_MODE_TO_IB[hvac_mode])
-
+        try:
+            if hvac_mode == HVACMode.OFF:
+                await self._controller.async_set_power_off(wait_for_ack=True)
+            else:
+                await self._controller.async_set_mode(
+                    MAP_OPERATION_MODE_TO_IB[hvac_mode], wait_for_ack=True
+                )
+        except IntesisBoxCommandError as exc:
+            raise HomeAssistantError(str(exc)) from exc
         self.async_write_ha_state()
 
-    async def async_turn_on(self):
+    async def async_turn_on(self) -> None:
         """Turn thermostat on."""
-        await self._controller.async_set_power_on()
+        try:
+            await self._controller.async_set_power_on(wait_for_ack=True)
+        except IntesisBoxCommandError as exc:
+            raise HomeAssistantError(str(exc)) from exc
         self.async_write_ha_state()
 
-    async def async_turn_off(self):
+    async def async_turn_off(self) -> None:
         """Turn thermostat off."""
         await self.async_set_hvac_mode(HVACMode.OFF)
 
-    async def async_set_fan_mode(self, fan_mode):
-        """Set fan mode (from quiet, low, medium, high, auto)."""
-        target = FAN_MODE_E_TO_I.get(fan_mode, fan_mode)
-        _LOGGER.debug(
-            "async_set_fan_mode(%s) -> fan speed %s", fan_mode, target.upper()
-        )
-        await self._controller.async_set_fan_speed(target.upper())
+    async def async_set_fan_mode(self, fan_mode: str) -> None:
+        """Set fan mode."""
+        if self._two_stage_fan:
+            target = self._two_stage_command(fan_mode.lower())
+        else:
+            target = FAN_MODE_E_TO_I.get(fan_mode.lower(), fan_mode).upper()
+        _LOGGER.debug("async_set_fan_mode(%s) -> fan speed %s", fan_mode, target)
+        try:
+            await self._controller.async_set_fan_speed(target, wait_for_ack=True)
+        except IntesisBoxCommandError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        self.async_write_ha_state()
 
-    async def async_set_swing_mode(self, swing_mode):
+    async def async_set_swing_mode(self, swing_mode: str) -> None:
         """Set the up/down vane position."""
         legacy = LEGACY_SWING_TO_AXES.get(str(swing_mode).lower())
-        if legacy is not None:
-            vertical, horizontal = legacy
-            await self._controller.async_set_vertical_vane(vertical)
-            if horizontal is not None and self._controller.has_horizontal_vane:
-                await self._controller.async_set_horizontal_vane(horizontal)
-            return
-        await self._controller.async_set_vertical_vane(vane_to_device(swing_mode))
+        try:
+            if legacy is not None:
+                vertical, horizontal = legacy
+                await self._controller.async_set_vertical_vane(
+                    vertical, wait_for_ack=True
+                )
+                if horizontal is not None and self._controller.has_horizontal_vane:
+                    await self._controller.async_set_horizontal_vane(
+                        horizontal, wait_for_ack=True
+                    )
+                return
+            await self._controller.async_set_vertical_vane(
+                vane_to_device(swing_mode), wait_for_ack=True
+            )
+        except IntesisBoxCommandError as exc:
+            raise HomeAssistantError(str(exc)) from exc
 
-    async def async_set_swing_horizontal_mode(self, swing_horizontal_mode):
+    async def async_set_swing_horizontal_mode(self, swing_horizontal_mode: str) -> None:
         """Set the left/right vane position."""
-        await self._controller.async_set_horizontal_vane(
-            vane_to_device(swing_horizontal_mode)
-        )
-
-    async def async_update(self):
-        """Copy values from controller dictionary to climate device."""
-        # Reconnection is owned by the controller's own backoff loop; this only
-        # mirrors the current state onto the entity.
-        self._power = self._controller.is_on
-        self._current_temp = self._controller.ambient_temperature
-        self._min_temp = self._controller.min_setpoint
-        self._max_temp = self._controller.max_setpoint
-        self._target_temperature = self._controller.setpoint
-
-        if self._controller.fan_speed:
-            self._fan_speed = self._controller.fan_speed.title()
-
-        # Operation mode. None for a mode we cannot map (or none received
-        # yet): hvac_mode must only ever return an HVACMode or None, because
-        # Home Assistant's state property raises on any other string.
-        ib_mode = self._controller.mode
-        self._current_operation = MAP_OPERATION_MODE_TO_HA.get(ib_mode)
-
-        # Vane positions, one per axis.
-        self._vane_vertical = vane_to_ha(self._controller.vertical_swing)
-        self._vane_horizontal = vane_to_ha(self._controller.horizontal_swing)
-
-        # Track connection lost/restored.
-        if self._connected != self._controller.is_connected:
-            self._connected = self._controller.is_connected
-            if self._connected:
-                _LOGGER.info("Connection to IntesisBox was restored.")
-            else:
-                _LOGGER.warning("Lost connection to IntesisBox.")
-
-    async def async_added_to_hass(self) -> None:
-        """Subscribe to controller pushes once added; unsubscribe on removal.
-
-        The controller is shared with the diagnostic platforms and owned by
-        the config entry, which stops it on unload. An entity must never stop
-        it: disabling just the climate entity would otherwise take the fault
-        and signal sensors down with it.
-        """
-        self._controller.add_update_callback(self.update_callback)
-        self.async_on_remove(
-            lambda: self._controller.remove_update_callback(self.update_callback)
-        )
+        try:
+            await self._controller.async_set_horizontal_vane(
+                vane_to_device(swing_horizontal_mode), wait_for_ack=True
+            )
+        except IntesisBoxCommandError as exc:
+            raise HomeAssistantError(str(exc)) from exc
 
     @property
-    def icon(self):
+    def icon(self) -> str | None:
         """Return the icon for the current state."""
-        icon = None
-        if self._power:
-            icon = MAP_STATE_ICONS.get(self._current_operation)
-        return icon
-
-    def update_callback(self):
-        """Let HA know there has been an update from the controller.
-
-        Guarded on entity_id as well as hass: during update_before_add the
-        entity already has hass but no entity_id yet, and writing state in
-        that window raises NoEntitySpecifiedError. The platform writes the
-        state itself as soon as the add completes, so nothing is lost.
-        """
-        _LOGGER.debug("IntesisBox sent a status update.")
-        if self.hass and self.entity_id:
-            self.schedule_update_ha_state(True)
+        if self._controller.is_on:
+            current_op = MAP_OPERATION_MODE_TO_HA.get(self._controller.mode or "")
+            if current_op is not None:
+                return MAP_STATE_ICONS.get(current_op)
+        return None
 
     @property
-    def min_temp(self):
+    def min_temp(self) -> float:
         """Return the minimum temperature for the current mode of operation."""
-        return self._min_temp
+        device_min = self._controller.min_setpoint
+        if self.hvac_mode == HVACMode.COOL and self._cool_min_temp is not None:
+            if device_min is None:
+                return self._cool_min_temp
+            return max(device_min, self._cool_min_temp)
+        return device_min if device_min is not None else super().min_temp
 
     @property
-    def max_temp(self):
+    def max_temp(self) -> float:
         """Return the maximum temperature for the current mode of operation."""
-        if self.hvac_mode == HVACMode.HEAT:
-            return min(self._max_temp or 28.0, 28.0)
-        return self._max_temp
+        device_max = self._controller.max_setpoint
+        if self.hvac_mode == HVACMode.HEAT and self._heat_max_temp is not None:
+            if device_max is None:
+                return self._heat_max_temp
+            return min(device_max, self._heat_max_temp)
+        return device_max if device_max is not None else super().max_temp
 
     @property
-    def target_temperature_step(self):
+    def target_temperature_step(self) -> float:
         """Return the supported step of target temperature."""
-        return 0.5
+        return self._temperature_step
 
     @property
-    def precision(self):
+    def precision(self) -> float:
         """Return the precision of the system."""
-        return 0.5
+        return self._temperature_step
 
     @property
-    def is_on(self):
-        """Return true if on."""
-        return self._power
-
-    @property
-    def should_poll(self):
-        """No polling: the controller holds a socket open and pushes changes."""
-        return False
-
-    @property
-    def hvac_modes(self):
+    def hvac_modes(self) -> list[HVACMode]:
         """List of available operation modes."""
         return self._operation_list
 
     @property
-    def fan_mode(self):
+    def fan_mode(self) -> str | None:
         """Return the current fan mode, or None before the first update."""
-        if self._fan_speed is None:
+        speed = self._controller.fan_speed
+        if speed is None:
             return None
+        token = speed.upper()
         if self._two_stage_fan:
-            if self._fan_speed in ("1", "2"):
-                return "low"
-            if self._fan_speed in ("3", "4"):
-                return "high"
-            if self._fan_speed.upper() == "AUTO":
+            if token == "AUTO":
                 return "auto"
-        return FAN_MODE_I_TO_E.get(self._fan_speed, self._fan_speed).lower()
+            if token in self._two_stage_low_speeds:
+                return "low"
+            if token in self._two_stage_high_speeds:
+                return "high"
+        return FAN_MODE_I_TO_E.get(token, token.lower())
 
     @property
-    def swing_mode(self):
+    def swing_mode(self) -> str | None:
         """Return the current up/down vane position."""
         if not self._enable_swing:
             return None
-        return self._vane_vertical
+        return vane_to_ha(self._controller.vertical_swing)
 
     @property
-    def swing_horizontal_mode(self):
+    def swing_horizontal_mode(self) -> str | None:
         """Return the current left/right vane position."""
         if not self._enable_swing:
             return None
-        return self._vane_horizontal
+        return vane_to_ha(self._controller.horizontal_swing)
 
     @property
-    def fan_modes(self):
+    def fan_modes(self) -> list[str]:
         """List of available fan modes."""
-        modes = [FAN_MODE_I_TO_E.get(mode.upper(), mode) for mode in self._fan_list]
         if self._two_stage_fan:
-            two_stage_allowed = {"auto", "low", "high"}
-            return [m for m in modes if m in two_stage_allowed]
-        return modes
+            modes: list[str] = []
+            if "AUTO" in self._raw_fan_list:
+                modes.append("auto")
+            if self._two_stage_low_speeds:
+                modes.append("low")
+            if self._two_stage_high_speeds:
+                modes.append("high")
+            return modes
+        return [FAN_MODE_I_TO_E.get(mode, mode.lower()) for mode in self._raw_fan_list]
 
     @property
-    def swing_modes(self):
-        """Available up/down vane positions, read live from the controller.
-
-        Not snapshotted at construction: the feature flag is evaluated live,
-        and the option list must move with it or the entity can advertise
-        SWING_MODE while offering an empty (or stale) list.
-        """
+    def swing_modes(self) -> list[str]:
+        """Available up/down vane positions, read live from the controller."""
         if not self._enable_swing or not self._controller.has_vertical_vane:
             return []
-        return [vane_to_ha(v) for v in self._controller.vane_vertical_list]
+        return [
+            mapped
+            for v in self._controller.vane_vertical_list
+            if (mapped := vane_to_ha(v)) is not None
+        ]
 
     @property
-    def swing_horizontal_modes(self):
+    def swing_horizontal_modes(self) -> list[str]:
         """Available left/right vane positions, read live from the controller."""
         if not self._enable_swing or not self._controller.has_horizontal_vane:
             return []
-        return [vane_to_ha(v) for v in self._controller.vane_horizontal_list]
+        return [
+            mapped
+            for v in self._controller.vane_horizontal_list
+            if (mapped := vane_to_ha(v)) is not None
+        ]
 
     @property
-    def assumed_state(self) -> bool:
-        """If the device is not connected we have to assume state."""
-        return not self._connected
-
-    @property
-    def available(self) -> bool:
-        """Unavailable while the controller has no working connection."""
-        return self._controller.is_connected
-
-    @property
-    def current_temperature(self):
+    def current_temperature(self) -> float | None:
         """Return the current temperature."""
-        return self._current_temp
+        return self._controller.ambient_temperature
 
     @property
-    def hvac_mode(self):
+    def hvac_mode(self) -> HVACMode | None:
         """Return the current mode of operation if unit is on."""
-        if self._power:
-            return self._current_operation
+        if self._controller.is_on:
+            return MAP_OPERATION_MODE_TO_HA.get(self._controller.mode or "")
         return HVACMode.OFF
 
     @property
-    def target_temperature(self):
-        """Return the set point the device is reporting.
-
-        No need to second-guess this by power state: the device reports a null
-        set point (32768, mapped to None) in modes where one does not apply, so
-        FAN mode already yields None on its own. Suppressing it while the unit
-        is merely off just loses the value from the card and from history.
-        """
-        return self._target_temperature
+    def target_temperature(self) -> float | None:
+        """Return the set point the device is reporting."""
+        return self._controller.setpoint
 
     @property
-    def supported_features(self):
+    def supported_features(self) -> ClimateEntityFeature:
         """Return the currently supported features.
 
         Swing is evaluated per read rather than cached, because a vane the

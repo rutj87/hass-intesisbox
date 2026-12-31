@@ -40,7 +40,7 @@ class Emulator(asyncio.Protocol):
 
     #: Write responses one byte at a time, forcing the client to reassemble.
     tear_frames = False
-    #: Answer the next SET with ERR instead of ACK.
+    #: Answer the next SET or LIMITS write with ERR instead of ACK.
     reject_next_set = False
     #: Which ID banner to report.
     id_banner = ID_GEN1
@@ -63,6 +63,7 @@ class Emulator(asyncio.Protocol):
         self.state = {
             k: v for k, v in DEFAULT_STATE.items() if k not in Emulator.absent_functions
         }
+        self.limits = dict(LIMITS)
         self.buffer = b""
 
     @classmethod
@@ -129,14 +130,28 @@ class Emulator(asyncio.Protocol):
 
         if line == "ID":
             self.send(f"{Emulator.id_banner}\r\n")
+        elif line == "INFO":
+            self.send(
+                "INFO:VERSION,1.0.2\r\nINFO:PROTVERSION,1.0.0\r\nINFO:SN,999K0021\r\n"
+            )
         elif line == "PING":
             self.send("ACK\r\n")
         elif line.startswith("LIMITS:"):
-            function = line.split(":", 1)[1]
+            payload = line.split(":", 1)[1]
+            if "," in payload:
+                if Emulator.reject_next_set:
+                    Emulator.reject_next_set = False
+                    self.send("ERR\r\n")
+                    return
+                function, value = payload.split(",", 1)
+                self.limits[function] = value
+                self.send("ACK\r\n")
+                return
+            function = payload
             if function in Emulator.unanswered_limits:
                 return
-            if function in LIMITS:
-                self.send(f"LIMITS:{function},{LIMITS[function]}\r\n")
+            if function in self.limits:
+                self.send(f"LIMITS:{function},{self.limits[function]}\r\n")
         elif head == "GET":
             function = line.split(":", 1)[1]
             if function == "*":

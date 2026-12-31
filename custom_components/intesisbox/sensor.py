@@ -1,4 +1,4 @@
-"""Diagnostic sensors for an IntesisBox device."""
+"""Sensors for an IntesisBox device."""
 
 from __future__ import annotations
 
@@ -7,7 +7,11 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import SIGNAL_STRENGTH_DECIBELS_MILLIWATT, EntityCategory
+from homeassistant.const import (
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    EntityCategory,
+    UnitOfTemperature,
+)
 
 from . import IntesisBoxConfigEntry
 from .entity import IntesisBoxEntity
@@ -20,14 +24,60 @@ PARALLEL_UPDATES = 0
 async def async_setup_entry(
     hass, entry: IntesisBoxConfigEntry, async_add_entities
 ) -> None:
-    """Add the diagnostic sensors for a config entry."""
+    """Add the sensors for a config entry."""
     controller = entry.runtime_data
     async_add_entities(
         [
+            IntesisBoxAmbientTemperature(controller, entry.title),
+            IntesisBoxTargetTemperature(controller, entry.title),
             IntesisBoxFaultCode(controller, entry.title),
             IntesisBoxSignalStrength(controller, entry.title),
         ]
     )
+
+
+class IntesisBoxAmbientTemperature(IntesisBoxEntity, SensorEntity):
+    """Ambient room temperature reported by the indoor unit."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "ambient_temperature"
+
+    def __init__(self, controller: IntesisBox, device_name: str) -> None:
+        """Set up the ambient temperature sensor."""
+        super().__init__(controller, device_name)
+        self._attr_unique_id = f"{controller.device_mac_address}-ambient_temperature"
+
+    @property
+    def native_value(self) -> float | None:
+        """The current ambient temperature in °C."""
+        return self._controller.ambient_temperature
+
+
+class IntesisBoxTargetTemperature(IntesisBoxEntity, SensorEntity):
+    """Current target setpoint reported by the indoor unit.
+
+    Disabled by default to avoid duplicating climate attribute history for
+    users who do not need a standalone setpoint sensor.
+    """
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_translation_key = "target_temperature"
+
+    def __init__(self, controller: IntesisBox, device_name: str) -> None:
+        """Set up the target setpoint sensor."""
+        super().__init__(controller, device_name)
+        self._attr_unique_id = f"{controller.device_mac_address}-target_temperature"
+
+    @property
+    def native_value(self) -> float | None:
+        """The current target setpoint in °C."""
+        return self._controller.setpoint
 
 
 class IntesisBoxFaultCode(IntesisBoxEntity, SensorEntity):

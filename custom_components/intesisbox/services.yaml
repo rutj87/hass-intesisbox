@@ -1,0 +1,44 @@
+set_temperature_limits:
+  name: Set hardware temperature limits
+  description: >-
+    Write hardware-enforced minimum and maximum setpoint limits directly to the
+    IntesisBox gateway via the WMP LIMITS:SETPTEMP command.
+  target:
+    device:
+      integration: intesisbox
+    entity:
+      integration: intesisbox
+  fields:
+    min_temp:
+      name: Minimum temperature
+      description: Lower setpoint bound in °C.
+      required: true
+      example: 18.0
+      selector:
+        number:
+          min: 10
+          max: 35
+          step: 0.5
+          unit_of_measurement: "°C"
+    max_temp:
+      name: Maximum temperature
+      description: Upper setpoint bound in °C.
+      required: true
+      example: 28.0
+      selector:
+        number:
+          min: 10
+          max: 35
+          step: 0.5
+          unit_of_measurement: "°C"
+
+refresh_state:
+  name: Refresh state
+  description: >-
+    Request an immediate full status refresh (GET,1:*) from the IntesisBox
+    gateway.
+  target:
+    device:
+      integration: intesisbox
+    entity:
+      integration: intesisbox

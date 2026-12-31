@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 import contextlib
+from dataclasses import dataclass
 import logging
+import socket
 import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
+
+DEFAULT_PORT = 3310
+DISCOVER_TIMEOUT = 2.0
 
 API_DISCONNECTED = "Disconnected"
 API_CONNECTING = "Connecting"
@@ -41,6 +47,9 @@ NULL_VALUES = ["-32768", "32768"]
 # The WMP spec (v1.11 §Overview) states the device closes the TCP connection
 # after 1 minute without traffic, and recommends a keepalive every 30-60s.
 KEEPALIVE_INTERVAL = 45
+# If no inbound traffic arrives within this window after sending PING, treat
+# the TCP socket as half-open/dead and force a reconnect.
+KEEPALIVE_TIMEOUT = 15.0
 # Full status refresh. Changes arrive spontaneously as CHN messages, so this is
 # only a backstop against missed pushes.
 STATUS_POLL_INTERVAL = 60 * 5
@@ -62,6 +71,11 @@ COMMAND_INTERVAL = 0.2
 # How long to wait for the device to confirm a mode change before giving up.
 CONFIRM_TIMEOUT = 10
 
+# How long to ignore mismatched CHN echoes after sending a command, preventing
+# rapid adjustments from snapping back while a serial indoor unit catches up.
+PENDING_LEASE_DURATION = 5.0
+LEASED_FUNCTIONS = frozenset({FUNCTION_SETPOINT, FUNCTION_FANSP, FUNCTION_MODE})
+
 # Commands sent on connect. ID is mandatory - without it we have no device
 # identity. The LIMITS queries are best effort: not every unit answers every
 # one (a device with no left/right vane may simply ignore LIMITS:VANELR), and
@@ -78,8 +92,9 @@ INIT_OPTIONAL = [
 # A full status dump is part of the handshake, not just the periodic poll: the
 # set of functions a device reports is how we discover which vane axes it
 # actually has, and the entity needs that before it can declare its features.
+# INFO is also requested best-effort for serial/hardware metadata.
 INIT_AWAITED = INIT_REQUIRED + INIT_OPTIONAL
-INIT_COMMANDS = INIT_AWAITED + ["GET,1:*"]
+INIT_COMMANDS = INIT_AWAITED + ["INFO", "GET,1:*"]
 
 # Once ID has arrived, wait this long for the rest of the handshake - the LIMITS
 # replies and the status dump - before becoming ready with whatever turned up.
@@ -104,6 +119,180 @@ DEFAULT_VANE_POSITIONS = ["AUTO", "1", "2", "3", "4", "5", "SWING"]
 background_tasks = set()
 
 
+class IntesisBoxError(Exception):
+    """Base error for IntesisBox communication failures."""
+
+
+class IntesisBoxCommandError(IntesisBoxError):
+    """Raised when the device rejects a command or fails to confirm it."""
+
+
+@dataclass(frozen=True)
+class DiscoveredDevice:
+    """An IntesisBox gateway discovered via WMP UDP broadcast."""
+
+    model: str
+    mac: str
+    ip: str
+    protocol: str
+    version: str
+    rssi: str | None = None
+
+
+def parse_discover_response(line: str) -> DiscoveredDevice | None:
+    """Parse one WMP UDP DISCOVER response line."""
+    text = line.strip()
+    if text.upper().startswith("DISCOVER:"):
+        text = text.split(":", 1)[1].strip()
+    elif text.upper().startswith("ID:"):
+        text = text.split(":", 1)[1].strip()
+    parts = [field.strip() for field in text.split(",")]
+    if len(parts) < 5:
+        return None
+    model, mac, ip = parts[0], parts[1], parts[2]
+    if not (model and mac and ip):
+        return None
+    is_v6 = len(parts) >= 8 and parts[3].upper() != "ASCII"
+    if is_v6:
+        protocol = "ASCII"
+        version = parts[3]
+        rssi = parts[4] or None
+    else:
+        protocol = parts[3]
+        version = parts[4]
+        rssi = parts[5] or None if len(parts) > 5 else None
+    return DiscoveredDevice(
+        model=model,
+        mac=mac,
+        ip=ip,
+        protocol=protocol,
+        version=version,
+        rssi=rssi,
+    )
+
+
+class _DiscoverProtocol(asyncio.DatagramProtocol):
+    """Collect UDP DISCOVER responses from gateways on the LAN."""
+
+    def __init__(self, devices: dict[str, DiscoveredDevice]) -> None:
+        self._devices = devices
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        try:
+            text = data.decode("ascii", errors="ignore")
+        except Exception:  # noqa: BLE001
+            return
+        for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            if not raw_line.strip():
+                continue
+            device = parse_discover_response(raw_line)
+            if device is not None:
+                self._devices[device.mac] = device
+
+
+async def async_discover_devices(
+    loop: asyncio.AbstractEventLoop | None = None,
+    port: int = DEFAULT_PORT,
+    timeout: float = DISCOVER_TIMEOUT,
+) -> list[DiscoveredDevice]:
+    """Broadcast a WMP UDP DISCOVER packet and collect responses."""
+    active_loop = loop or asyncio.get_running_loop()
+    devices: dict[str, DiscoveredDevice] = {}
+    transport: asyncio.DatagramTransport | None = None
+    try:
+        transport, _ = await active_loop.create_datagram_endpoint(
+            lambda: _DiscoverProtocol(devices),
+            family=socket.AF_INET,
+            allow_broadcast=True,
+        )
+        transport.sendto(b"DISCOVER", ("255.255.255.255", port))
+        await asyncio.sleep(timeout)
+    except OSError as exc:
+        _LOGGER.debug("UDP discovery failed: %r", exc)
+        return []
+    finally:
+        if transport is not None:
+            transport.close()
+    return list(devices.values())
+
+
+def _coalesce_key(cmd: str) -> tuple[str, str] | None:
+    """Return a deduplication key for commands that can safely coalesce."""
+    if cmd.startswith("SET,1:"):
+        func = cmd.split(":", 1)[1].split(",", 1)[0]
+        return ("SET", func)
+    if cmd in ("PING", "GET,1:*", f"GET,1:{FUNCTION_AMBTEMP}"):
+        return ("POLL", cmd)
+    return None
+
+
+def _expects_ack(cmd: str) -> bool:
+    """Return True if the gateway responds ACK/ERR to this command."""
+    return cmd.startswith("SET,") or (cmd.startswith("LIMITS:") and "," in cmd)
+
+
+class _CommandQueue:
+    """Coalescing outbound command queue with optional per-command ACK futures."""
+
+    def __init__(self) -> None:
+        self._items: deque[tuple[str, asyncio.Future[bool] | None]] = deque()
+        self._not_empty = asyncio.Event()
+
+    def empty(self) -> bool:
+        """Return True if no commands are queued."""
+        return not self._items
+
+    def put_nowait(self, cmd: str, future: asyncio.Future[bool] | None = None) -> None:
+        """Queue a command, superseding any queued command with the same key."""
+        key = _coalesce_key(cmd)
+        if key is not None:
+            for idx, (existing_cmd, existing_future) in enumerate(self._items):
+                if _coalesce_key(existing_cmd) == key:
+                    self._items[idx] = (cmd, future)
+                    if existing_future is not None and not existing_future.done():
+                        existing_future.set_result(True)
+                    self._not_empty.set()
+                    return
+        self._items.append((cmd, future))
+        self._not_empty.set()
+
+    async def put(self, cmd: str, future: asyncio.Future[bool] | None = None) -> None:
+        """Async wrapper around put_nowait."""
+        self.put_nowait(cmd, future)
+
+    def get_nowait(self) -> str:
+        """Pop the next command string without waiting."""
+        cmd, _ = self._items.popleft()
+        if not self._items:
+            self._not_empty.clear()
+        return cmd
+
+    async def get(self) -> str:
+        """Wait for and return the next command string."""
+        cmd, _ = await self.get_with_future()
+        return cmd
+
+    async def get_with_future(self) -> tuple[str, asyncio.Future[bool] | None]:
+        """Wait for and return the next (command, future) pair."""
+        while not self._items:
+            await self._not_empty.wait()
+        item = self._items.popleft()
+        if not self._items:
+            self._not_empty.clear()
+        return item
+
+    def clear(self, exc: Exception | None = None) -> None:
+        """Drop every queued command, optionally failing attached futures."""
+        while self._items:
+            _, future = self._items.popleft()
+            if future is not None and not future.done():
+                if exc is not None:
+                    future.set_exception(exc)
+                else:
+                    future.cancel()
+        self._not_empty.clear()
+
+
 def clean_background_task(task):
     """Handle background task completion, logging any unexpected failure."""
     background_tasks.discard(task)
@@ -124,33 +313,48 @@ def ensure_background_task(coro, loop):
 class IntesisBox(asyncio.Protocol):
     """Handles communication with an intesisbox device via WMP."""
 
-    def __init__(self, ip: str, port: int = 3310, loop=None):
+    def __init__(
+        self,
+        ip: str,
+        port: int = DEFAULT_PORT,
+        loop=None,
+        *,
+        readonly_vanes: set[str] | None = None,
+    ):
         """Set up base state."""
         self._ip = ip
         self._port = port
-        self._mac = None
-        self._device: dict[str, str] = {}
-        self._pending_setpoint: str | None = None
-        self._pending_setpoint_time: float = 0.0
+        self._mac: str | None = None
+        self._device: dict[str, str | None] = {}
+        self._pending_leases: dict[str, tuple[str, float]] = {}
         self._connectionStatus = API_DISCONNECTED
         self._transport: asyncio.Transport | None = None
         self._updateCallbacks: list[Callable[[], None]] = []
         self._errorCallbacks: list[Callable[[str], None]] = []
+        self._vaneReadonlyCallbacks: list[Callable[[str], None]] = []
         self._errorMessage: str | None = None
-        self._controllerType = None
+        self._controllerType: str | None = None
         self._model: str | None = None
         self._firmversion: str | None = None
         self._rssi: str | None = None
+        self._device_name: str | None = None
+        self._serial_number: str | None = None
+        self._hw_version: str | None = None
+        self._info: dict[str, str] = {}
         self._eventLoop = loop
 
         # Receive buffer. TCP is a byte stream, so a single data_received() may
         # carry a partial line, several lines, or both.
         self._buffer = b""
 
-        # Outbound commands are serialised through a queue drained by a single
-        # writer task, so every write happens on the event loop thread and no
-        # two callers can interleave.
-        self._write_queue: asyncio.Queue[str] = asyncio.Queue()
+        # Track inbound traffic for zombie/half-open TCP detection.
+        self._last_rx_time: float = 0.0
+        self._rx_event = asyncio.Event()
+
+        # Outbound commands are serialised through a coalescing queue drained
+        # by a single writer task, so every write happens on the event loop
+        # thread and rapid adjustments do not pile up stale SET frames.
+        self._write_queue = _CommandQueue()
 
         # Set once ID and every LIMITS reply have been received.
         self._ready = asyncio.Event()
@@ -164,10 +368,11 @@ class IntesisBox(asyncio.Protocol):
         self._tasks: dict[str, asyncio.Task] = {}
         self._stopped = False
 
-        # The SET currently awaiting its ACK/ERR. The writer holds the next
-        # command until this resolves, so at most one SET is ever outstanding
+        # The command currently awaiting its ACK/ERR. The writer holds the next
+        # command until this resolves, so at most one write is ever outstanding
         # and a bare ERR can be attributed to it unambiguously.
         self._outstanding_set: str | None = None
+        self._outstanding_future: asyncio.Future[bool] | None = None
         self._set_replied = asyncio.Event()
 
         # Reconnect backoff, held on the instance so it survives the reconnect
@@ -175,11 +380,12 @@ class IntesisBox(asyncio.Protocol):
         self._reconnect_delay = RECONNECT_MIN_DELAY
 
         # Some units report a vane position but refuse to be commanded to one.
-        # Learned from an ERR rather than assumed. Persists for the lifetime
-        # of this controller instance; an integration reload starts fresh.
+        # Learned from an ERR rather than assumed; may also be pre-seeded from
+        # persisted storage across restarts.
+        pre_readonly = readonly_vanes or set()
         self._vane_settable: dict[str, bool] = {
-            FUNCTION_VANEUD: True,
-            FUNCTION_VANELR: True,
+            FUNCTION_VANEUD: FUNCTION_VANEUD not in pre_readonly,
+            FUNCTION_VANELR: FUNCTION_VANELR not in pre_readonly,
         }
 
         # Limits
@@ -227,10 +433,13 @@ class IntesisBox(asyncio.Protocol):
         self._ready.clear()
         self._pending_init = set(INIT_AWAITED)
         self._outstanding_set = None
+        self._outstanding_future = None
+        self._last_rx_time = time.monotonic()
 
         # Drain anything queued while disconnected; it refers to a dead socket.
-        while not self._write_queue.empty():
-            self._write_queue.get_nowait()
+        self._write_queue.clear(
+            IntesisBoxCommandError("Connection re-established; stale command dropped")
+        )
 
         self._start_task("writer", self._writer())
         self._start_task("init", self.query_initial_state())
@@ -254,6 +463,9 @@ class IntesisBox(asyncio.Protocol):
         self._connectionStatus = API_DISCONNECTED
         self._transport = None
         self._ready.clear()
+        self._pending_leases.clear()
+        self._fail_outstanding_future(IntesisBoxCommandError("Connection lost"))
+        self._write_queue.clear(IntesisBoxCommandError("Connection lost"))
         self._cancel_all_tasks()
         self._fail_change_waiters(ConnectionResetError("Connection lost"))
         self._send_update_callback()
@@ -349,6 +561,16 @@ class IntesisBox(asyncio.Protocol):
             return
         ensure_background_task(self.async_connect(), self._eventLoop)
 
+    async def async_reconnect(self) -> None:
+        """Force an immediate reconnection cycle."""
+        self._stopped = False
+        self._reconnect_delay = RECONNECT_MIN_DELAY
+        if self._transport is not None and not self._transport.is_closing():
+            self._close_transport()
+        else:
+            self._cancel_task("reconnect")
+            self._schedule_reconnect()
+
     def _close_transport(self) -> None:
         """Close the transport if there is one."""
         if self._transport is not None and not self._transport.is_closing():
@@ -359,6 +581,9 @@ class IntesisBox(asyncio.Protocol):
         self._stopped = True
         self._connectionStatus = API_DISCONNECTED
         self._ready.clear()
+        self._pending_leases.clear()
+        self._fail_outstanding_future(IntesisBoxCommandError("Stopped"))
+        self._write_queue.clear(IntesisBoxCommandError("Stopped"))
         self._cancel_all_tasks()
         self._fail_change_waiters(ConnectionResetError("Stopped"))
         self._close_transport()
@@ -368,52 +593,110 @@ class IntesisBox(asyncio.Protocol):
     # Outbound commands
     # ------------------------------------------------------------------
 
+    def _fail_outstanding_future(self, exc: Exception) -> None:
+        """Fail and clear the currently awaited command future, if any."""
+        future = self._outstanding_future
+        self._outstanding_future = None
+        self._outstanding_set = None
+        if future is not None and not future.done():
+            future.set_exception(exc)
+
+    def _resolve_outstanding_future(self, result: bool = True) -> None:
+        """Resolve and clear the currently awaited command future, if any."""
+        future = self._outstanding_future
+        self._outstanding_future = None
+        self._outstanding_set = None
+        if future is not None and not future.done():
+            future.set_result(result)
+
     async def _writer(self) -> None:
         """Drain the write queue, one command at a time, on the event loop."""
         while True:
-            cmd = await self._write_queue.get()
+            cmd, future = await self._write_queue.get_with_future()
             transport = self._transport
             if transport is None or transport.is_closing():
                 _LOGGER.debug("Dropping %r, transport is gone", cmd)
+                if future is not None and not future.done():
+                    future.set_exception(
+                        IntesisBoxCommandError("IntesisBox is not connected")
+                    )
                 continue
             try:
                 transport.write(f"{cmd}\r".encode("ascii"))
             except Exception as exc:  # noqa: BLE001 - surface, do not crash writer
                 _LOGGER.error("Failed to send %r: %r", cmd, exc)
+                if future is not None and not future.done():
+                    future.set_exception(IntesisBoxCommandError(str(exc)))
                 continue
             _LOGGER.debug("Data sent: %r", cmd)
-            if cmd.startswith("SET,"):
-                # Hold the queue until the device answers this SET, so at most
-                # one is outstanding and a bare ERR is unambiguously its reply.
+            if _expects_ack(cmd):
+                # Hold the queue until the device answers this command, so at
+                # most one write is outstanding and a bare ERR is unambiguously
+                # its reply.
                 self._outstanding_set = cmd
+                self._outstanding_future = future
                 self._set_replied.clear()
                 try:
                     async with asyncio.timeout(SET_REPLY_TIMEOUT):
                         await self._set_replied.wait()
                 except TimeoutError:
                     _LOGGER.debug("No reply to %r within %ss", cmd, SET_REPLY_TIMEOUT)
+                    self._resolve_outstanding_future(False)
                 self._outstanding_set = None
+                self._outstanding_future = None
+            elif future is not None and not future.done():
+                future.set_result(True)
             await asyncio.sleep(COMMAND_INTERVAL)
 
-    async def _send(self, cmd: str) -> None:
-        """Queue a command for transmission."""
-        await self._write_queue.put(cmd)
+    async def _send(self, cmd: str, *, wait_for_ack: bool = False) -> bool:
+        """Queue a command for transmission, optionally awaiting its ACK/ERR."""
+        if not wait_for_ack:
+            await self._write_queue.put(cmd)
+            return True
+
+        writer = self._tasks.get("writer")
+        if (
+            self._transport is None
+            or self._transport.is_closing()
+            or writer is None
+            or writer.done()
+        ):
+            raise IntesisBoxCommandError(f"IntesisBox {self._ip} is not connected")
+
+        future: asyncio.Future[bool] = self._eventLoop.create_future()
+        await self._write_queue.put(cmd, future)
+        return await future
 
     def send_threadsafe(self, cmd: str) -> None:
         """Queue a command from outside the event loop thread."""
         self._eventLoop.call_soon_threadsafe(self._write_queue.put_nowait, cmd)
 
     async def query_initial_state(self):
-        """Fetch identification and limits from the device upon connection."""
+        """Fetch identification, info, limits, and state upon connection."""
         for cmd in INIT_COMMANDS:
             await self._send(cmd)
 
     async def keep_alive(self):
-        """Send PING periodically to reset the device's watchdog timer."""
+        """Send PING periodically and close the socket if the gateway goes silent."""
         while True:
             await asyncio.sleep(KEEPALIVE_INTERVAL)
             _LOGGER.debug("Sending keepalive")
+            sent_at = time.monotonic()
+            self._rx_event.clear()
             await self._send("PING")
+            try:
+                async with asyncio.timeout(KEEPALIVE_TIMEOUT):
+                    while self._last_rx_time < sent_at:
+                        await self._rx_event.wait()
+                        self._rx_event.clear()
+            except TimeoutError:
+                _LOGGER.warning(
+                    "IntesisBox %s did not answer keepalive within %ss; closing connection",
+                    self._ip,
+                    KEEPALIVE_TIMEOUT,
+                )
+                self._close_transport()
+                return
 
     async def poll_status(self):
         """Periodically request a full status refresh."""
@@ -427,6 +710,10 @@ class IntesisBox(asyncio.Protocol):
             await asyncio.sleep(AMBTEMP_POLL_INTERVAL)
             await self._send(f"GET,1:{FUNCTION_AMBTEMP}")
 
+    async def async_refresh(self) -> None:
+        """Request an immediate full status refresh from the gateway."""
+        await self._send("GET,1:*")
+
     # ------------------------------------------------------------------
     # Inbound data
     # ------------------------------------------------------------------
@@ -437,6 +724,9 @@ class IntesisBox(asyncio.Protocol):
         TCP is a byte stream: a chunk may end mid-line, so the tail is buffered
         until the rest of the line arrives.
         """
+        self._last_rx_time = time.monotonic()
+        self._rx_event.set()
+
         self._buffer += data
         # Per the spec (§2) lines end with \r, \n or \r\n.
         self._buffer = self._buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -466,16 +756,16 @@ class IntesisBox(asyncio.Protocol):
         if line == "PONG":
             return False
         if line == "ACK":
-            # The outstanding SET was accepted; release the writer.
+            # The outstanding command was accepted; release the writer.
             if self._outstanding_set is not None:
-                self._outstanding_set = None
+                self._resolve_outstanding_future(True)
                 self._set_replied.set()
             return False
         if line == "ERR":
             # The spec (§FAQs) returns a bare ERR for an invalid value or a
             # write to a read-only function, with no indication of which
-            # command failed. The writer holds the queue while a SET awaits
-            # its reply, so the outstanding SET - if any - is the culprit.
+            # command failed. The writer holds the queue while a write awaits
+            # its reply, so the outstanding command - if any - is the culprit.
             return self._handle_error_response()
 
         cmdList = line.split(":", 1)
@@ -487,6 +777,9 @@ class IntesisBox(asyncio.Protocol):
             self._parse_id_received(args)
             self._mark_init_complete("ID")
             return True
+        if cmd == "INFO":
+            self._parse_info_received(args)
+            return False
         if cmd == "PONG":
             # Not in the spec: real gateways answer PING with PONG:<rssi>, a
             # live signal reading. Treat it as a state change so it reaches
@@ -504,31 +797,39 @@ class IntesisBox(asyncio.Protocol):
         return False
 
     def _handle_error_response(self) -> bool:
-        """Attribute a bare ERR to the SET awaiting its reply, if any."""
+        """Attribute a bare ERR to the write awaiting its reply, if any."""
         recent = self._outstanding_set
+        message = f"Device rejected {recent or 'a command'}"
         if recent is not None:
-            self._outstanding_set = None
+            self._fail_outstanding_future(IntesisBoxCommandError(message))
             self._set_replied.set()
 
         if recent:
             _LOGGER.warning("IntesisBox %s rejected %r", self._ip, recent)
         else:
             _LOGGER.warning("IntesisBox %s rejected a command", self._ip)
-        self._send_error_callback(f"Device rejected {recent or 'a command'}")
+        self._send_error_callback(message)
 
-        # A refused vane write means this unit reports its vane position but
-        # will not be commanded to one. Stop offering the control rather than
-        # presenting one that always fails.
         if recent and recent.startswith("SET,1:"):
             function = recent.split(":", 1)[1].split(",", 1)[0]
+            # If the rejected command wrote an optimistic value under a lease,
+            # clear the lease and ask the device for its real state so Home
+            # Assistant rolls back promptly.
+            if function in self._pending_leases:
+                self._pending_leases.pop(function, None)
+                self._write_queue.put_nowait(f"GET,1:{function}")
+
+            # A refused vane write means this unit reports its vane position
+            # but will not be commanded to one. Stop offering the control
+            # rather than presenting one that always fails.
             if function in self._vane_settable and self._vane_settable[function]:
                 self._vane_settable[function] = False
                 _LOGGER.warning(
-                    "IntesisBox %s refuses to set %s; treating that vane as "
-                    "read-only for this session",
+                    "IntesisBox %s refuses to set %s; treating that vane as read-only",
                     self._ip,
                     function,
                 )
+                self._send_vane_readonly_callback(function)
                 return True
         return False
 
@@ -610,16 +911,41 @@ class IntesisBox(asyncio.Protocol):
         self._mac = info[1]
         self._firmversion = info[offset]
         self._rssi = info[offset + 1] if len(info) > offset + 1 else None
+        name_idx = offset + 2
+        self._device_name = (
+            info[name_idx] if len(info) > name_idx and info[name_idx] else None
+        )
         self._controllerType = "V6" if is_v6 else "V1"
 
         _LOGGER.debug(
-            "Updated info: model=%s mac=%s version=%s rssi=%s type=%s",
+            "Updated info: model=%s mac=%s version=%s rssi=%s name=%s type=%s",
             self._model,
             self._mac,
             self._firmversion,
             self._rssi,
+            self._device_name,
             self._controllerType,
         )
+
+    def _parse_info_received(self, args: str) -> None:
+        """Parse an INFO:<key>,<value> response line."""
+        parts = args.split(",", 1)
+        if len(parts) != 2:
+            return
+        key = parts[0].strip().upper()
+        value = parts[1].strip()
+        if not key or not value:
+            return
+        self._info[key] = value
+        if key == "SN":
+            self._serial_number = value
+        elif key == "PROTVERSION":
+            self._hw_version = value
+
+    def _set_pending_lease(self, function: str, value: str) -> None:
+        """Open an optimistic lease window for a commanded function."""
+        self._pending_leases[function] = (value, time.monotonic())
+        self._device[function] = value
 
     def _parse_change_received(self, args):
         """Parse a CHN status change message."""
@@ -627,25 +953,25 @@ class IntesisBox(asyncio.Protocol):
         if len(parts) != 2:
             _LOGGER.warning("Malformed change message: %r", args)
             return
-        function, value = parts[0].strip(), parts[1].strip()
-        if value in NULL_VALUES:
-            value = None
+        function, raw_value = parts[0].strip(), parts[1].strip()
+        value: str | None = None if raw_value in NULL_VALUES else raw_value
 
-        if function == FUNCTION_SETPOINT:
+        if function in self._pending_leases:
+            expected, started = self._pending_leases[function]
             now = time.monotonic()
-            if self._pending_setpoint is not None:
-                if value == self._pending_setpoint:
-                    self._pending_setpoint = None
-                elif (now - self._pending_setpoint_time) < 5.0:
-                    _LOGGER.debug(
-                        "Ignoring stale CHN setpoint %s; pending requested is %s (%.2fs elapsed)",
-                        value,
-                        self._pending_setpoint,
-                        now - self._pending_setpoint_time,
-                    )
-                    return
-                else:
-                    self._pending_setpoint = None
+            if value == expected:
+                self._pending_leases.pop(function, None)
+            elif (now - started) < PENDING_LEASE_DURATION:
+                _LOGGER.debug(
+                    "Ignoring stale CHN %s=%s; pending requested is %s (%.2fs elapsed)",
+                    function,
+                    value,
+                    expected,
+                    now - started,
+                )
+                return
+            else:
+                self._pending_leases.pop(function, None)
 
         self._device[function] = value
 
@@ -740,37 +1066,44 @@ class IntesisBox(asyncio.Protocol):
     # Public control surface
     # ------------------------------------------------------------------
 
-    async def async_set_temperature(self, setpoint: float) -> None:
+    async def async_set_temperature(
+        self, setpoint: float, *, wait_for_ack: bool = False
+    ) -> None:
         """Set the target temperature."""
         # round(), not int(): 22.3 * 10 is 222.999..., and truncation would
         # set the device 0.1 degrees below what the user asked for.
         set_temp = round(setpoint * 10)
-        self._pending_setpoint = str(set_temp)
-        self._pending_setpoint_time = time.monotonic()
-        self._device[FUNCTION_SETPOINT] = str(set_temp)
-        await self._set_value(FUNCTION_SETPOINT, set_temp)
+        self._set_pending_lease(FUNCTION_SETPOINT, str(set_temp))
+        await self._set_value(FUNCTION_SETPOINT, set_temp, wait_for_ack=wait_for_ack)
 
-    async def async_set_fan_speed(self, fan_speed: str) -> None:
+    async def async_set_fan_speed(
+        self, fan_speed: str, *, wait_for_ack: bool = False
+    ) -> None:
         """Set the fan speed."""
-        await self._set_value(FUNCTION_FANSP, fan_speed)
+        self._set_pending_lease(FUNCTION_FANSP, fan_speed)
+        await self._set_value(FUNCTION_FANSP, fan_speed, wait_for_ack=wait_for_ack)
 
-    async def async_set_vertical_vane(self, vane: str) -> None:
+    async def async_set_vertical_vane(
+        self, vane: str, *, wait_for_ack: bool = False
+    ) -> None:
         """Set the vertical vane."""
-        await self._set_value(FUNCTION_VANEUD, vane)
+        await self._set_value(FUNCTION_VANEUD, vane, wait_for_ack=wait_for_ack)
 
-    async def async_set_horizontal_vane(self, vane: str) -> None:
+    async def async_set_horizontal_vane(
+        self, vane: str, *, wait_for_ack: bool = False
+    ) -> None:
         """Set the horizontal vane."""
-        await self._set_value(FUNCTION_VANELR, vane)
+        await self._set_value(FUNCTION_VANELR, vane, wait_for_ack=wait_for_ack)
 
-    async def async_set_power_off(self) -> None:
+    async def async_set_power_off(self, *, wait_for_ack: bool = False) -> None:
         """Turn the device off."""
-        await self._set_value(FUNCTION_ONOFF, POWER_OFF)
+        await self._set_value(FUNCTION_ONOFF, POWER_OFF, wait_for_ack=wait_for_ack)
 
-    async def async_set_power_on(self) -> None:
+    async def async_set_power_on(self, *, wait_for_ack: bool = False) -> None:
         """Turn the device on."""
-        await self._set_value(FUNCTION_ONOFF, POWER_ON)
+        await self._set_value(FUNCTION_ONOFF, POWER_ON, wait_for_ack=wait_for_ack)
 
-    async def async_set_mode(self, mode: str) -> None:
+    async def async_set_mode(self, mode: str, *, wait_for_ack: bool = False) -> None:
         """Set the mode, confirming the change before turning the unit on.
 
         Some units apply ONOFF and MODE out of order, so when the unit is off
@@ -778,27 +1111,51 @@ class IntesisBox(asyncio.Protocol):
         """
         if mode not in MODES:
             _LOGGER.warning("Ignoring unsupported mode %r", mode)
+            if wait_for_ack:
+                raise IntesisBoxCommandError(f"Unsupported mode {mode!r}")
             return
 
         _LOGGER.debug("Setting MODE to %s", mode)
-        await self._set_value(FUNCTION_MODE, mode)
-
         if self.is_on:
+            self._set_pending_lease(FUNCTION_MODE, mode)
+            await self._set_value(FUNCTION_MODE, mode, wait_for_ack=wait_for_ack)
             return
+
+        await self._set_value(FUNCTION_MODE, mode, wait_for_ack=wait_for_ack)
 
         if await self._wait_for_value(FUNCTION_MODE, mode):
             _LOGGER.debug("MODE confirmed as %s, powering on", mode)
-            await self.async_set_power_on()
+            await self.async_set_power_on(wait_for_ack=wait_for_ack)
         else:
             _LOGGER.error(
                 "IntesisBox %s did not confirm mode %s, not powering on",
                 self._ip,
                 mode,
             )
+            if wait_for_ack:
+                raise IntesisBoxCommandError(
+                    f"IntesisBox {self._ip} did not confirm mode {mode}"
+                )
 
-    async def _set_value(self, uid: str, value: str | int) -> None:
+    async def async_set_temperature_limits(
+        self, min_temp: float, max_temp: float, *, wait_for_ack: bool = True
+    ) -> None:
+        """Write hardware setpoint limits to the gateway via WMP LIMITS."""
+        if min_temp >= max_temp:
+            raise ValueError("min_temp must be strictly less than max_temp")
+        min_raw = round(min_temp * 10)
+        max_raw = round(max_temp * 10)
+        await self._send(
+            f"LIMITS:{FUNCTION_SETPOINT},[{min_raw},{max_raw}]",
+            wait_for_ack=wait_for_ack,
+        )
+        await self._send(f"LIMITS:{FUNCTION_SETPOINT}")
+
+    async def _set_value(
+        self, uid: str, value: str | int, *, wait_for_ack: bool = False
+    ) -> None:
         """Change a setting on the thermostat."""
-        await self._send(f"SET,1:{uid},{value}")
+        await self._send(f"SET,1:{uid},{value}", wait_for_ack=wait_for_ack)
 
     # ------------------------------------------------------------------
     # Properties
@@ -877,9 +1234,24 @@ class IntesisBox(asyncio.Protocol):
         return self._model
 
     @property
+    def device_name(self) -> str | None:
+        """Configured gateway name from the ID reply, if present."""
+        return self._device_name
+
+    @property
     def firmware_version(self) -> str | None:
         """Firmware version of the IntesisBox."""
         return self._firmversion
+
+    @property
+    def serial_number(self) -> str | None:
+        """Gateway serial number from INFO, if reported."""
+        return self._serial_number
+
+    @property
+    def hw_version(self) -> str | None:
+        """Hardware/protocol version from INFO, if reported."""
+        return self._hw_version
 
     @property
     def is_on(self) -> bool:
@@ -974,13 +1346,18 @@ class IntesisBox(asyncio.Protocol):
         """
         return {
             "model": self._model,
+            "device_name": self._device_name,
             "firmware": self._firmversion,
+            "hw_version": self._hw_version,
+            "serial_number": self._serial_number,
             "mac": self._mac,
             "controller_type": self._controllerType,
+            "info": dict(self._info),
             "rssi": self._rssi,
             "connection": self._connectionStatus,
             "ready": self._ready.is_set(),
             "pending_init": sorted(self._pending_init),
+            "pending_leases": sorted(self._pending_leases),
             "limits": {
                 "setpoint": [self._setpoint_minimum, self._setpoint_maximum],
                 "fan_speeds": list(self._fan_speed_list),
@@ -1017,6 +1394,11 @@ class IntesisBox(asyncio.Protocol):
         for callback in self._errorCallbacks:
             callback(message)
 
+    def _send_vane_readonly_callback(self, function: str) -> None:
+        """Notify listeners that a vane axis was learned to be read-only."""
+        for callback in self._vaneReadonlyCallbacks:
+            callback(function)
+
     def add_update_callback(self, method):
         """Public method to add a callback subscriber."""
         self._updateCallbacks.append(method)
@@ -1029,3 +1411,7 @@ class IntesisBox(asyncio.Protocol):
     def add_error_callback(self, method):
         """Public method to add a callback subscriber."""
         self._errorCallbacks.append(method)
+
+    def add_vane_readonly_callback(self, method: Callable[[str], None]) -> None:
+        """Subscribe to notifications when a vane axis is learned read-only."""
+        self._vaneReadonlyCallbacks.append(method)

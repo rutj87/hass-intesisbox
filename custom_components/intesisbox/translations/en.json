@@ -12,17 +12,26 @@
     "step": {
       "user": {
         "data": {
-          "host": "Host"
+          "host": "Host",
+          "port": "Port"
         },
         "title": "IntesisBox",
         "description": "Integration for Intesis Home Automation Interface devices supporting the WMP protocol over the local network"
       },
+      "pick_device": {
+        "data": {
+          "device": "Discovered gateway"
+        },
+        "title": "Select IntesisBox gateway",
+        "description": "Choose a discovered IntesisBox gateway on your network, or select manual entry."
+      },
       "reconfigure": {
         "data": {
-          "host": "Host"
+          "host": "Host",
+          "port": "Port"
         },
         "title": "Change device address",
-        "description": "Enter the new address of the same device. Entity ids, names and history are kept."
+        "description": "Enter the new address or port of the same device. Entity ids, names and history are kept."
       }
     }
   },
@@ -32,7 +41,21 @@
         "name": "Fault"
       }
     },
+    "button": {
+      "refresh_state": {
+        "name": "Refresh state"
+      },
+      "reconnect": {
+        "name": "Reconnect"
+      }
+    },
     "sensor": {
+      "ambient_temperature": {
+        "name": "Ambient temperature"
+      },
+      "target_temperature": {
+        "name": "Target temperature"
+      },
       "fault_code": {
         "name": "Fault code"
       },
@@ -45,10 +68,13 @@
     "step": {
       "init": {
         "title": "IntesisBox Options",
-        "description": "Configure optional features for this IntesisBox device.",
+        "description": "Configure optional features and setpoint limits for this IntesisBox device.",
         "data": {
           "enable_swing": "Enable Swing Mode (vane position control)",
-          "two_stage_fan": "Two-stage fan unit (limit fan speeds to Low, High, and Auto)"
+          "two_stage_fan": "Two-stage fan unit (limit fan speeds to Low, High, and Auto)",
+          "temperature_step": "Target temperature step",
+          "heat_max_temp": "Maximum heating setpoint (°C, 0 = device default)",
+          "cool_min_temp": "Minimum cooling setpoint (°C, 0 = device default)"
         }
       }
     }
