@@ -1,7 +1,7 @@
 {
   "domain": "intesisbox",
   "name": "IntesisBox",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "documentation": "https://github.com/rutj87/hass-intesisbox",
   "issue_tracker": "https://github.com/rutj87/hass-intesisbox/issues",
   "dependencies": [],

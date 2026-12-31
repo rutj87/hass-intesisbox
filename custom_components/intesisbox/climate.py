@@ -34,6 +34,12 @@ from .intesisbox import MODES, IntesisBox, IntesisBoxCommandError
 
 _LOGGER = logging.getLogger(__name__)
 
+# Home Assistant 2026.11 introduced native_* temperature properties on
+# ClimateEntity and deprecated the non-native overrides for 2027.11. Detect
+# support dynamically so the integration stays warning-free on 2026.11+ while
+# remaining compatible with earlier 2026.x releases and test harnesses.
+_USE_NATIVE_CLIMATE_PROPS = hasattr(ClimateEntity, "native_current_temperature")
+
 # All commands funnel through one TCP socket.
 PARALLEL_UPDATES = 1
 
@@ -122,7 +128,31 @@ async def async_setup_entry(
 class IntesisBoxAC(IntesisBoxEntity, ClimateEntity):
     """Represents an Intesisbox air conditioning device."""
 
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    if _USE_NATIVE_CLIMATE_PROPS:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+
+        @property
+        def native_current_temperature(self) -> float | None:
+            """Return the current temperature."""
+            return self._controller.ambient_temperature
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            """Return the set point the device is reporting."""
+            return self._controller.setpoint
+
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
+
+        @property
+        def current_temperature(self) -> float | None:
+            """Return the current temperature."""
+            return self._controller.ambient_temperature
+
+        @property
+        def target_temperature(self) -> float | None:
+            """Return the set point the device is reporting."""
+            return self._controller.setpoint
 
     def __init__(
         self,
@@ -467,21 +497,11 @@ class IntesisBoxAC(IntesisBoxEntity, ClimateEntity):
         ]
 
     @property
-    def current_temperature(self) -> float | None:
-        """Return the current temperature."""
-        return self._controller.ambient_temperature
-
-    @property
     def hvac_mode(self) -> HVACMode | None:
         """Return the current mode of operation if unit is on."""
         if self._controller.is_on:
             return MAP_OPERATION_MODE_TO_HA.get(self._controller.mode or "")
         return HVACMode.OFF
-
-    @property
-    def target_temperature(self) -> float | None:
-        """Return the set point the device is reporting."""
-        return self._controller.setpoint
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
